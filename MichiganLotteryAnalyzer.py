@@ -6,10 +6,19 @@ LLM-powered lottery pattern analysis and prediction system with 10-year historic
 import streamlit as st
 import os
 import sys
+
+# Force UTF-8 encoding for Windows console to prevent emoji crashes
+if sys.stdout.encoding.lower() != 'utf-8':
+    try:
+        sys.stdout.reconfigure(encoding='utf-8')
+    except (AttributeError, ValueError):
+        pass
+
 import time
 import csv
 from datetime import datetime, timedelta
 from typing import Dict, List, Any, Optional
+from pathlib import Path
 import pandas as pd
 from collections import Counter
 import statistics
@@ -56,6 +65,16 @@ try:
 except ImportError:
     CSV_SCRAPER_AVAILABLE = False
     print("⚠️ CSV scraper not available, falling back to old methods")
+
+# Import unified CSV manager
+try:
+    from unified_csv_manager import UnifiedCSVManager
+    UNIFIED_CSV_AVAILABLE = True
+    unified_csv = UnifiedCSVManager()
+except Exception as e:
+    UNIFIED_CSV_AVAILABLE = False
+    unified_csv = None
+    print(f"⚠️ Unified CSV manager not available: {e}")
 
 # Try to import local LLM libraries for CUDA acceleration
 # Optimized for Python 3.11 compatibility
@@ -620,56 +639,52 @@ def get_csv_scraper():
 
 def fetch_from_csv(game_name: str) -> Dict[str, Any]:
     """
-    New CSV-based fetch function that uses the ProductionMichiganScraper
-    This replaces the old web scraping methods with reliable CSV data
+    Fetch from unified CSV which is updated by the scraper
+    This is the primary data source
     """
-    scraper = get_csv_scraper()
-    if not scraper:
-        return {
-            'success': False,
-            'numbers': [],
-            'draw_date': None,
-            'error': 'CSV scraper not available'
-        }
-    
     try:
-        result = scraper.get_latest_numbers(game_name)
-        
-        if result['success']:
-            # Format the result to match expected structure
-            formatted_result = {
-                'success': True,
-                'numbers': result['numbers'],
-                'draw_date': result['draw_date'],
-                'source': 'csv'
-            }
-            
-            # Handle bonus numbers for games that have them
-            if game_name == "Lucky for Life" and len(result['numbers']) >= 6:
-                formatted_result['main_numbers'] = result['numbers'][:5]
-                formatted_result['bonus_number'] = result['numbers'][5]
-            elif game_name in ["Powerball", "Mega Millions"] and len(result['numbers']) >= 6:
-                formatted_result['main_numbers'] = result['numbers'][:5]
-                formatted_result['bonus_number'] = result['numbers'][5]
-            else:
-                formatted_result['main_numbers'] = result['numbers']
-                
-            return formatted_result
-        else:
-            return {
-                'success': False,
-                'numbers': [],
-                'draw_date': None,
-                'error': result.get('error', 'Failed to fetch from CSV')
-            }
-            
+        if UNIFIED_CSV_AVAILABLE and unified_csv:
+            latest = unified_csv.get_latest_for_game(game_name)
+            if latest:
+                return {
+                    'success': True,
+                    'numbers': latest.get('numbers', []),
+                    'draw_date': latest.get('draw_date'),
+                    'bonus_number': latest.get('bonus_number'),
+                    'source': 'unified_csv'
+                }
     except Exception as e:
-        return {
-            'success': False,
-            'numbers': [],
-            'draw_date': None,
-            'error': f'CSV fetch error: {str(e)}'
-        }
+        print(f"Error fetching from unified CSV: {e}")
+    
+    # Fallback to old scraper if unified CSV not available
+    if CSV_SCRAPER_AVAILABLE:
+        scraper = get_csv_scraper()
+        if scraper:
+            try:
+                result = scraper.get_latest_numbers(game_name)
+                if result['success']:
+                    # Also save to unified CSV for future use
+                    if UNIFIED_CSV_AVAILABLE and unified_csv:
+                        try:
+                            unified_csv.add_or_update_result(
+                                game_name=game_name,
+                                draw_date=result['draw_date'],
+                                numbers=result['numbers'],
+                                bonus_number=result.get('bonus_number'),
+                                source='scraper_fallback'
+                            )
+                        except:
+                            pass
+                    return result
+            except:
+                pass
+    
+    return {
+        'success': False,
+        'numbers': [],
+        'draw_date': None,
+        'error': 'CSV data not available'
+    }
 
 def enhanced_fetch_lottery_results_integrated(game_name: str) -> Dict[str, Any]:
     """Enhanced lottery fetcher with CSV priority and drawing schedule awareness"""
@@ -2548,63 +2563,69 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-def get_csv_lottery_data(game_name: str, days: int = 30) -> List[Dict]:
-    """Get lottery data from CSV files using the new scraper"""
-    scraper = get_csv_scraper()
-    if not scraper:
-        return []
-    
-    try:
-        # Get recent history from CSV
-        history = scraper.get_recent_history(game_name, days)
-        if not history:
-            return []
-        
-        # Convert to the expected format
-        results = []
-        for entry in history:
-            # Parse the date 
-            try:
-                draw_date_str = entry['draw_date']
-                # Try to parse different date formats
-                for fmt in ['%A, %b %d, %Y', '%a, %b %d, %Y', '%B %d, %Y', '%b %d, %Y']:
-                    try:
-                        draw_date = datetime.strptime(draw_date_str, fmt)
+# Initialize unified CSV on app startup (consolidate individual CSVs if needed)
+def initialize_unified_csv():
+    """Initialize and consolidate CSV data on app startup"""
+    global unified_csv
+    if UNIFIED_CSV_AVAILABLE and unified_csv:
+        # Check if we need to consolidate (if individual CSVs are newer)
+        try:
+            unified_path = Path(unified_csv.get_csv_path())
+            source_folder = Path("final_integrated_data")
+            
+            # Check if unified CSV is empty or old
+            should_consolidate = False
+            if not unified_path.exists() or unified_path.stat().st_size < 100:
+                should_consolidate = True
+            elif source_folder.exists():
+                # Check if any individual CSV is newer than unified CSV
+                unified_mtime = unified_path.stat().st_mtime
+                for csv_file in source_folder.glob("*_Complete.csv"):
+                    if csv_file.stat().st_mtime > unified_mtime:
+                        should_consolidate = True
                         break
-                    except ValueError:
-                        continue
-                else:
-                    # If no format matches, use current date
-                    draw_date = datetime.now()
-                
-                # Create result entry
+            
+            if should_consolidate:
+                print("🔄 Consolidating individual CSVs into unified format...")
+                unified_csv.consolidate_from_individual_csvs()
+                print("✅ Unified CSV initialized")
+        except Exception as e:
+            print(f"⚠️ CSV consolidation warning: {e}")
+
+# Run initialization on startup
+initialize_unified_csv()
+
+def get_csv_lottery_data(game_name: str, days: int = 30) -> List[Dict]:
+    """Get lottery data from unified CSV file"""
+    try:
+        if UNIFIED_CSV_AVAILABLE and unified_csv:
+            # Get recent history from unified CSV
+            history = unified_csv.get_recent_for_game(game_name, count=max(10, days))
+            if not history:
+                return []
+            
+            # Convert to the expected format
+            results = []
+            for entry in history:
                 result = {
-                    'date': draw_date,
-                    'numbers': entry['numbers'],
-                    'game': game_name
+                    'date': datetime.strptime(entry['draw_date'], '%Y-%m-%d') if entry.get('draw_date') else datetime.now(),
+                    'numbers': entry.get('numbers', []),
+                    'game': game_name,
+                    'source': 'unified_csv'
                 }
                 
                 # Handle bonus numbers
-                if game_name == "Lucky for Life" and len(entry['numbers']) >= 6:
-                    result['main_numbers'] = entry['numbers'][:5]
-                    result['bonus_number'] = entry['numbers'][5]
-                elif game_name in ["Powerball", "Mega Millions"] and len(entry['numbers']) >= 6:
-                    result['main_numbers'] = entry['numbers'][:5]
-                    result['bonus_number'] = entry['numbers'][5]
-                else:
-                    result['main_numbers'] = entry['numbers']
+                if entry.get('bonus_number'):
+                    result['bonus_number'] = entry['bonus_number']
+                    result['main_numbers'] = entry.get('numbers', [])
                 
                 results.append(result)
-                
-            except Exception as e:
-                print(f"⚠️ Error processing CSV entry for {game_name}: {e}")
-                continue
-        
-        return results
-        
+            
+            return results
     except Exception as e:
-        print(f"⚠️ Error getting CSV data for {game_name}: {e}")
-        return []
+        print(f"⚠️ Error reading unified CSV for {game_name}: {e}")
+    
+    return []
 
 def get_lottery_data(game_name: str, days: int = 30) -> List[Dict]:
     """Get lottery data, prioritizing CSV data, then logged results, then sample data"""
@@ -4662,7 +4683,7 @@ def main():
                                 history = []
                         if not history:
                             # Fallback to results already loaded by get_lottery_data
-                            history = [{"numbers": r.get("numbers", []), "draw_date": r.get("draw_date") or r.get("date") or ""} for r in results[:max(200, days_to_analyze)]]
+                            history = [{"numbers": r.get("numbers", []), "bonus_number": r.get("bonus_number"), "draw_date": r.get("draw_date") or r.get("date") or ""} for r in results[:max(200, days_to_analyze)]]
 
                         mla3 = mla3_predict(history, selected_game, n_sets=5)
                         all_suggestions = {}
@@ -4919,13 +4940,55 @@ def main():
                 
                 csv_entries = []
                 log_entries = []
-                latest_source = "log"
+                latest_source = "csv"
                 
-                # Use log files - they have clean, correct data
-                log_entries = load_winning_numbers_from_log(selected_game, 10)
-                if log_entries:
-                    latest_source = "log"
-                    csv_entries = []  # Don't use CSV, logs are authoritative
+                # Priority 1: Unified CSV (single source of truth)
+                csv_is_stale = False
+                if UNIFIED_CSV_AVAILABLE and unified_csv:
+                    try:
+                        csv_entries = unified_csv.get_recent_for_game(selected_game, count=10)
+                        if csv_entries:
+                            # Check if data is stale (older than 2 days)
+                            latest_entry = csv_entries[0]
+                            csv_date_str = latest_entry.get('draw_date', '')
+                            parsed_csv_date = datetime.strptime(csv_date_str, '%Y-%m-%d') if csv_date_str else None
+                            
+                            if parsed_csv_date:
+                                days_old = (datetime.now() - parsed_csv_date).days
+                                if days_old > 2:
+                                    csv_is_stale = True
+                                    st.warning(f"⚠️ Data is {days_old} days old (last: {csv_date_str}). Click 'Update CSV Now' in sidebar to fetch latest.")
+                                
+                                latest_source = "unified_csv"
+                    except Exception as e:
+                        print(f"Error reading unified CSV: {e}")
+                        csv_entries = []
+                
+                # If no CSV data, try log files
+                if not csv_entries:
+                    log_entries = load_winning_numbers_from_log(selected_game, 10)
+                    if log_entries:
+                        latest_source = "log"
+                        csv_entries = []  # Don't use CSV, logs are authoritative
+                
+                # If still no data, fetch from lottery data system (which handles both CSV and samples)
+                if not csv_entries and not log_entries:
+                    try:
+                        all_results = get_lottery_data(selected_game, 30)  # Get 30 days of data
+                        if all_results:
+                            # Convert to CSV entry format
+                            for result in all_results[:10]:
+                                csv_entry = {
+                                    'draw_date': result.get('date', datetime.now()).strftime('%Y-%m-%d') if isinstance(result.get('date'), datetime) else str(result.get('date', '')),
+                                    'numbers': result.get('numbers', []),
+                                    'main_numbers': result.get('main_numbers', result.get('numbers', [])),
+                                    'bonus_number': result.get('bonus_number'),
+                                    'source': result.get('source', 'generated')
+                                }
+                                csv_entries.append(csv_entry)
+                            latest_source = "system"
+                    except Exception as e:
+                        print(f"Warning: Could not fetch lottery data for {selected_game}: {e}")
 
                 # Helper to parse dates
                 def _parse_date_any(s: str):
@@ -4957,7 +5020,6 @@ def main():
 
                 # Prefer CSV when available; fall back to logs
                 use_csv = True if csv_entries else False
-                latest_source = "csv" if use_csv else "log"
                 # Still compute latest parsed dates for helpful captions/notes
                 latest_log_dt = None
                 if log_entries:
@@ -5010,10 +5072,12 @@ def main():
                         st.dataframe(recent_df, use_container_width=True, hide_index=True)
                         # Badge: show which source/date used; include hint if logs appear newer by parsed date
                         latest_used = csv_entries[0].get('draw_date', '') if csv_entries else ''
-                        if latest_log_dt and latest_csv_dt and latest_log_dt > latest_csv_dt:
-                            st.caption(f"Source: CSV • Last draw used: {latest_used} • Note: Logs appear newer by parsed date")
+                        if latest_source == "system":
+                            st.caption(f"🔄 Source: System Data Cache • Last draw used: {latest_used} • Status: ✅ Updated")
+                        elif latest_log_dt and latest_csv_dt and latest_log_dt > latest_csv_dt:
+                            st.caption(f"📊 Source: CSV • Last draw used: {latest_used} • Note: Logs appear newer by parsed date")
                         else:
-                            st.caption(f"Source: CSV • Last draw used: {latest_used}")
+                            st.caption(f"📊 Source: CSV • Last draw used: {latest_used}")
                     else:
                         st.info(f"No recent CSV history available for {selected_game}.")
                 else:
@@ -5042,8 +5106,46 @@ def main():
                         else:
                             st.caption(f"Source: Log • Last draw used: {latest_used}")
                     else:
-                        # Neither logs nor CSV available; offer inline quick actions and show CSV diagnostics
-                        st.info(f"No recent results available for {selected_game}. Use the automated fetch or manual entry to add data.")
+                        # No data from logs or CSV; try to fetch from system data
+                        st.info(f"📡 Fetching latest data for {selected_game}...")
+                        try:
+                            # One more attempt to get data from the system
+                            system_results = get_lottery_data(selected_game, 30)
+                            if system_results:
+                                # Display the data we found
+                                recent_data = []
+                                game_cfg = LOTTERY_GAMES.get(selected_game, {})
+                                numbers_count = game_cfg.get('numbers_count', 5)
+                                for i, result in enumerate(system_results[:10], start=1):
+                                    date_obj = result.get('date', datetime.now()) if isinstance(result.get('date'), datetime) else datetime.now()
+                                    date_str = date_obj.strftime('%Y-%m-%d')
+                                    time_str = date_obj.strftime('%I:%M:%S %p')
+                                    main_numbers = result.get('main_numbers', result.get('numbers', []))
+                                    bonus_number = result.get('bonus_number')
+                                    
+                                    row_data = {
+                                        '#': i,
+                                        'Date': date_str,
+                                        'Time': time_str,
+                                        'Numbers': ', '.join(map(str, main_numbers))
+                                    }
+                                    if bonus_number:
+                                        row_data['Bonus'] = bonus_number
+                                    recent_data.append(row_data)
+                                
+                                if recent_data:
+                                    recent_df = pd.DataFrame(recent_data)
+                                    st.dataframe(recent_df, use_container_width=True, hide_index=True)
+                                    st.success("✅ Latest data loaded from system cache. Use 'Update CSV' button in the sidebar to fetch fresh data from Michigan Lottery.")
+                                    latest_update = system_results[0].get('date', datetime.now())
+                                    if isinstance(latest_update, datetime):
+                                        latest_update_str = latest_update.strftime('%Y-%m-%d')
+                                    else:
+                                        latest_update_str = str(latest_update)
+                                    st.caption(f"🔄 Source: System Cache • Last draw: {latest_update_str}")
+                        except Exception as e:
+                            st.warning(f"Could not load data: {str(e)}")
+                        
                         if CSV_SCRAPER_AVAILABLE:
                             # CSV diagnostics panel
                             try:

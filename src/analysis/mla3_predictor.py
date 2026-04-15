@@ -60,9 +60,16 @@ def df_from_history(history: List[Dict]) -> pd.DataFrame:
     rows = []
     for rec in history:
         nums = _ensure_int_list(rec.get("numbers", []))
+        bonus = rec.get("bonus_number")
+        if bonus is not None:
+            try:
+                bonus = int(bonus)
+            except (ValueError, TypeError):
+                bonus = None
         rows.append({
             "draw_date": rec.get("draw_date"),
             "numbers": nums,
+            "bonus_number": bonus
         })
     return pd.DataFrame(rows)
 
@@ -195,16 +202,27 @@ def pick_bonus(spec: GameSpec, df: pd.DataFrame) -> Optional[int]:
     freq = Counter()
     start = max(0, len(df) - 120)
     for _, row in df.iloc[start:].iterrows():
-        nums = row.get("numbers", [])
-        if isinstance(nums, list) and len(nums) > spec.numbers_count:
-            # assume last element is bonus when present in source
-            b = nums[-1]
+        b = getattr(row, "bonus_number", None)
+        if pd.notna(b) and b is not None:
             if lo <= b <= hi:
                 freq[b] += 1
+        else:
+            nums = getattr(row, "numbers", [])
+            if isinstance(nums, list) and len(nums) > spec.numbers_count:
+                # assume last element is bonus when present in source
+                b = nums[-1]
+                if lo <= b <= hi:
+                    freq[b] += 1
+    
+    import random
     if not freq:
-        # fallback: centered choice
-        return int(np.clip(int((lo + hi) / 2), lo, hi))
-    return max(range(lo, hi + 1), key=lambda x: (freq.get(x, 0), -abs(x - (lo + hi) / 2)))
+        # fallback: random choice instead of static integer
+        return random.randint(lo, hi)
+        
+    # pick most frequent bonus, randomly resolving ties
+    max_freq = max(freq.values())
+    candidates = [b for b, f in freq.items() if f == max_freq]
+    return random.choice(candidates)
 
 
 from typing import Any
